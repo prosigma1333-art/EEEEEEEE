@@ -1,0 +1,106 @@
+name: blud
+
+on:
+  push:
+    paths:
+      - "*.zip"
+      - "project/**"
+      - ".github/workflows/blud.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: blud
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # needed to tell which zip is newest
+
+      - name: Unzip uploads (newer replaces older)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob nocaseglob
+          zips=(*.zip)
+          shopt -u nocaseglob
+
+          if (( ${#zips[@]} )); then
+            # oldest first, so the newest upload wins
+            mapfile -t ordered < <(
+              for z in "${zips[@]}"; do
+                printf '%s\t%s\n' "$(git log -1 --format=%ct -- "$z")" "$z"
+              done | sort -t $'\t' -k1,1n -k2,2V | cut -f2-
+            )
+
+            for z in "${ordered[@]}"; do
+              echo "Unpacking $z"
+              tmp=$(mktemp -d)
+              unzip -oq "./$z" -d "$tmp"
+              rm -rf "$tmp/__MACOSX"
+
+              root=$(find "$tmp" -name 'settings.gradle*' -printf '%d\t%h\n' | sort -n | head -n 1 | cut -f2-)
+              if [[ -n "$root" ]]; then
+                # full project: throw away the old one
+                rm -rf project
+                mkdir project
+              else
+                # patch zip: copy changed files over the current project
+                root=$(find "$tmp" -maxdepth 2 -type d -name app -printf '%h\n' | head -n 1)
+                if [[ -z "$root" || ! -d project ]]; then
+                  echo "::error::$z has no Gradle project (or app/ folder to patch with)"
+                  exit 1
+                fi
+              fi
+              cp -a "$root"/. project/
+              rm -rf project/.github "$tmp"
+              git rm -q -- "$z"
+            done
+          fi
+
+          if [[ ! -d project ]]; then
+            echo "::error::Upload a project zip to the top of the repo first"
+            exit 1
+          fi
+
+          if [[ ! -f debug.keystore ]]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug"
+          fi
+
+      - name: Save unpacked files to the repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A project
+          git add -f debug.keystore
+          if ! git diff --cached --quiet; then
+            git commit -m "blud: unpack uploads"
+            git pull --rebase
+            git push
+          fi
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.9"
+
+      - name: Build APK
+        run: gradle -p project assembleDebug --stacktrace
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: apk
+          path: project/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
